@@ -23,6 +23,9 @@ The project was founded by [Dirkjan Ochtman](https://github.com/djc) and
 - Pluggable cryptography, with a standard implementation backed by
   [rustls][rustls] and [*ring*][ring]
 - Application-layer datagrams for small, unreliable messages
+- Connection-layer support for the QUIC Extended Key Update extension
+  ([draft-ietf-quic-extended-key-update][extended-key-update]), pending a TLS backend
+  that implements the underlying TLS Extended Key Update
 - Future-based async API
 - Minimum supported Rust version of 1.80.0
 
@@ -125,3 +128,4 @@ crates will always be at least 6 months old at the time of release.
 [documentation]: https://quinn-rs.github.io/quinn/networking-introduction.html
 [sans-io]: https://sans-io.readthedocs.io/how-to-sans-io.html
 [insecure]: https://github.com/quinn-rs/quinn/blob/main/quinn/examples/insecure_connection.rs
+[extended-key-update]: https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/

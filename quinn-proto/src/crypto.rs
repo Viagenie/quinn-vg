@@ -76,6 +76,57 @@ pub trait Session: Send + Sync + 'static {
     /// Compute keys for the next key update
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>>;
 
+    /// Whether the QUIC Extended Key Update extension has been negotiated
+    ///
+    /// Implements negotiation as described in
+    /// [draft-ietf-quic-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/):
+    /// extended key update is used only when both peers advertised the `Extended_Key_Update`
+    /// TLS flag during the handshake. This returns `true` once that negotiation is known to have
+    /// succeeded.
+    ///
+    /// While this returns `true`, the RFC 9001 Section 6 key update mechanism MUST NOT be used.
+    /// Key updates are instead coordinated through [`initiate_extended_key_update()`] and
+    /// [`poll_extended_key_update()`], and the freshly derived secrets they produce are used to
+    /// switch the Key Phase.
+    ///
+    /// The default implementation returns `false`, meaning the extension is unsupported and the
+    /// standard RFC 9001 key update is used. A TLS backend that implements
+    /// [draft-ietf-tls-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-tls-extended-key-update/)
+    /// overrides this.
+    ///
+    /// [`initiate_extended_key_update()`]: Self::initiate_extended_key_update
+    /// [`poll_extended_key_update()`]: Self::poll_extended_key_update
+    fn extended_key_update_negotiated(&self) -> bool {
+        false
+    }
+
+    /// Begin a QUIC Extended Key Update as the initiator
+    ///
+    /// Causes a subsequent [`write_handshake()`](Self::write_handshake) to emit an
+    /// `ExtendedKeyUpdate` TLS handshake message with the `key_update_request` subtype, to be
+    /// carried in a QUIC CRYPTO frame. This must only be called after the QUIC handshake has been
+    /// confirmed.
+    ///
+    /// Returns `true` if the update was started. Returns `false` if the extension was not
+    /// negotiated or an extended key update is already in progress.
+    ///
+    /// The default implementation returns `false`.
+    fn initiate_extended_key_update(&mut self) -> bool {
+        false
+    }
+
+    /// Poll for the completion of an in-progress QUIC Extended Key Update
+    ///
+    /// Returns the freshly derived 1-RTT packet protection keys once the `ExtendedKeyUpdate`
+    /// request/response exchange has completed and new traffic secrets are available. The QUIC
+    /// state machine calls this after feeding handshake data to the session via
+    /// [`read_handshake()`](Self::read_handshake) and [`write_handshake()`](Self::write_handshake).
+    ///
+    /// The default implementation returns `None`.
+    fn poll_extended_key_update(&mut self) -> Option<ExtendedKeyUpdate> {
+        None
+    }
+
     /// Verify the integrity of a retry packet
     fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool;
 
@@ -99,6 +150,27 @@ pub struct KeyPair<T> {
     pub local: T,
     /// Key for decrypting data
     pub remote: T,
+}
+
+/// The result of a completed QUIC Extended Key Update exchange
+///
+/// Produced by [`Session::poll_extended_key_update()`] once an `ExtendedKeyUpdate`
+/// request/response exchange has completed and new traffic secrets have been derived, as
+/// specified in
+/// [draft-ietf-quic-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/).
+pub struct ExtendedKeyUpdate {
+    /// The newly derived 1-RTT packet protection keys
+    ///
+    /// The header protection keys are not updated by an extended key update, so only the packet
+    /// keys are returned. The key and IV are derived from the new traffic secret as defined in
+    /// Section 5.1 of RFC 9001.
+    pub keys: KeyPair<Box<dyn PacketKey>>,
+    /// Whether this endpoint initiated the exchange
+    ///
+    /// The initiator flips the Key Phase bit immediately and protects new packets with the new
+    /// write secret. The responder retains the previous secrets until it receives a packet with
+    /// the flipped Key Phase bit and successfully decrypts it with the new keys.
+    pub initiated_locally: bool,
 }
 
 /// A complete set of keys for a certain packet space

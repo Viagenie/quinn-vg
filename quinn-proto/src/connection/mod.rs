@@ -183,9 +183,15 @@ pub struct Connection {
     prev_crypto: Option<PrevCrypto>,
     /// 1-RTT keys to be used for the next key update
     ///
-    /// These are generated in advance to prevent timing attacks and/or DoS by third-party attackers
-    /// spoofing key updates.
+    /// For RFC 9001 key updates these are generated in advance to prevent timing attacks and/or
+    /// DoS by third-party attackers spoofing key updates. When the QUIC Extended Key Update
+    /// extension is negotiated, the next keys instead come from a fresh `ExtendedKeyUpdate`
+    /// exchange, so this is `None` while no such exchange has completed.
     next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
+    /// Whether a locally-initiated QUIC Extended Key Update
+    /// (draft-ietf-quic-extended-key-update) is awaiting completion of its
+    /// `ExtendedKeyUpdate` request/response exchange
+    ext_key_update_in_progress: bool,
     accepted_0rtt: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
@@ -312,6 +318,7 @@ impl Connection {
             highest_space: SpaceId::Initial,
             prev_crypto: None,
             next_crypto: None,
+            ext_key_update_in_progress: false,
             accepted_0rtt: false,
             permit_idle_reset: true,
             idle_timeout: match config.max_idle_timeout {
@@ -1281,9 +1288,18 @@ impl Connection {
     /// Update traffic keys spontaneously
     ///
     /// This can be useful for testing key updates, as they otherwise only happen infrequently.
+    ///
+    /// When the QUIC Extended Key Update extension
+    /// ([draft-ietf-quic-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/))
+    /// has been negotiated, this instead initiates an extended key update: an `ExtendedKeyUpdate`
+    /// request/response exchange is performed with the peer before the Key Phase bit is flipped.
     pub fn force_key_update(&mut self) {
         if !self.state.is_established() {
             debug!("ignoring forced key update in illegal state");
+            return;
+        }
+        if self.crypto.extended_key_update_negotiated() {
+            self.initiate_ext_key_update();
             return;
         }
         if self.prev_crypto.is_some() {
@@ -1293,6 +1309,64 @@ impl Connection {
             return;
         }
         self.update_keys(None, false);
+    }
+
+    /// Whether the QUIC Extended Key Update extension is in use on this connection
+    ///
+    /// Returns `true` once the handshake has confirmed that both peers negotiated
+    /// [draft-ietf-quic-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/).
+    /// While this is `true`, key updates are coordinated extended key updates rather than the
+    /// RFC 9001 Section 6 mechanism.
+    pub fn extended_key_update_negotiated(&self) -> bool {
+        self.crypto.extended_key_update_negotiated()
+    }
+
+    /// Begin a QUIC Extended Key Update as the initiator
+    ///
+    /// The `ExtendedKeyUpdate(key_update_request)` message is emitted by [`Self::write_crypto`] via
+    /// the crypto session's `write_handshake`. The Key Phase bit is only flipped once the matching
+    /// `key_update_response` has been received and processed, in [`Self::handle_ext_key_update`].
+    fn initiate_ext_key_update(&mut self) {
+        if self.ext_key_update_in_progress {
+            debug!("ignoring redundant extended key update");
+            return;
+        }
+        if !self.crypto.initiate_extended_key_update() {
+            debug!("crypto session declined to initiate extended key update");
+            return;
+        }
+        trace!("initiating extended key update");
+        self.ext_key_update_in_progress = true;
+        // Flush the `key_update_request` into a CRYPTO frame now. Post-handshake `write_crypto` is
+        // otherwise only run while processing incoming packets, which would delay the request.
+        self.write_crypto();
+    }
+
+    /// Apply the result of any completed QUIC Extended Key Update exchange
+    ///
+    /// Called after handshake data has been exchanged with the crypto session, since the
+    /// `ExtendedKeyUpdate` messages are carried in CRYPTO frames.
+    fn handle_ext_key_update(&mut self) {
+        while let Some(update) = self.crypto.poll_extended_key_update() {
+            // The freshly derived secrets become the keys for the upcoming Key Phase. Under
+            // extended key update there is no KDF ratchet, so these replace any previously
+            // staged keys.
+            self.next_crypto = Some(update.keys);
+            if update.initiated_locally {
+                // Initiator: flip the Key Phase bit immediately and protect new packets with the
+                // new write secret (draft-ietf-quic-extended-key-update Section 5). The old read
+                // secret is retained via `prev_crypto` until the responder's flipped packet
+                // arrives.
+                trace!("extended key update completed (initiator); switching keys");
+                self.update_keys(None, false);
+                self.ext_key_update_in_progress = false;
+            } else {
+                // Responder: retain the previous secrets until a packet with the flipped Key
+                // Phase bit is received and decrypted with the new keys, which drives the switch
+                // through the incoming-key-update path in `decrypt_packet`.
+                trace!("extended key update completed (responder); awaiting key phase flip");
+            }
+        }
     }
 
     /// Get a session reference
@@ -2144,7 +2218,8 @@ impl Connection {
             ));
         }
 
-        let space = &mut self.spaces[space];
+        let space_id = space;
+        let space = &mut self.spaces[space_id];
         let max = end.saturating_sub(space.crypto_stream.bytes_read());
         if max > self.config.crypto_buffer_size as u64 {
             return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
@@ -2160,6 +2235,15 @@ impl Connection {
             if self.crypto.read_handshake(&chunk.bytes)? {
                 self.events.push_back(Event::HandshakeDataReady);
             }
+        }
+
+        if space_id == SpaceId::Data {
+            // Post-handshake CRYPTO carries `ExtendedKeyUpdate` messages. Reading a
+            // `key_update_request` may have completed an exchange (for the responder) and queued a
+            // `key_update_response` that must be flushed; unlike the handshake spaces, the 1-RTT
+            // receive path does not otherwise call `write_crypto`. `write_crypto` also polls for
+            // the completed exchange.
+            self.write_crypto();
         }
 
         Ok(())
@@ -2202,6 +2286,10 @@ impl Connection {
                 data: outgoing,
             });
         }
+
+        // Emitting an `ExtendedKeyUpdate` response may have completed an extended key update
+        // exchange (e.g. the responder derives new secrets when answering a request).
+        self.handle_ext_key_update();
     }
 
     /// Switch to stronger cryptography during handshake
@@ -2212,12 +2300,25 @@ impl Connection {
         );
         trace!("{:?} keys ready", space);
         if space == SpaceId::Data {
-            // Precompute the first key update
-            self.next_crypto = Some(
-                self.crypto
-                    .next_1rtt_keys()
-                    .expect("handshake should be complete"),
-            );
+            if self.crypto.extended_key_update_negotiated() {
+                // Under the Extended Key Update extension the next keys are established by a fresh
+                // `ExtendedKeyUpdate` exchange rather than the KDF ratchet, so they are not
+                // precomputed. The key phase size is set to the confidentiality limit so that
+                // routine updates are only triggered as that limit approaches.
+                self.next_crypto = None;
+                self.key_phase_size = crypto
+                    .packet
+                    .local
+                    .confidentiality_limit()
+                    .saturating_sub(KEY_UPDATE_MARGIN);
+            } else {
+                // Precompute the first key update
+                self.next_crypto = Some(
+                    self.crypto
+                        .next_1rtt_keys()
+                        .expect("handshake should be complete"),
+                );
+            }
         }
 
         self.spaces[space].crypto = Some(crypto);
@@ -3567,14 +3668,38 @@ impl Connection {
 
     fn update_keys(&mut self, end_packet: Option<(u64, Instant)>, remote: bool) {
         trace!("executing key update");
-        // Generate keys for the key phase after the one we're switching to, store them in
-        // `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
-        // `prev_crypto`.
-        let new = self
-            .crypto
-            .next_1rtt_keys()
+        // Switch to the keys staged in `next_crypto`, moving the current keys into `prev_crypto`.
+        let switch_to = self
+            .next_crypto
+            .take()
             .expect("only called for `Data` packets");
-        self.key_phase_size = new
+        // Stage the keys for the following update. Under the Extended Key Update extension the next
+        // keys are established by a fresh `ExtendedKeyUpdate` exchange rather than the KDF ratchet,
+        // so none are generated here; a subsequent Key Phase flip without such an exchange is
+        // rejected as a `KEY_UPDATE_ERROR` (see `packet_crypto::decrypt_packet_body`).
+        let next = if self.crypto.extended_key_update_negotiated() {
+            None
+        } else {
+            Some(
+                self.crypto
+                    .next_1rtt_keys()
+                    .expect("only called for `Data` packets"),
+            )
+        };
+        self.switch_keys(switch_to, next, end_packet, remote);
+    }
+
+    /// Install `switch_to` as the current 1-RTT keys, retaining the previous keys in `prev_crypto`
+    /// to decrypt reordered packets, staging `next` for the following update, and toggling the Key
+    /// Phase bit
+    fn switch_keys(
+        &mut self,
+        switch_to: KeyPair<Box<dyn PacketKey>>,
+        next: Option<KeyPair<Box<dyn PacketKey>>>,
+        end_packet: Option<(u64, Instant)>,
+        remote: bool,
+    ) {
+        self.key_phase_size = switch_to
             .local
             .confidentiality_limit()
             .saturating_sub(KEY_UPDATE_MARGIN);
@@ -3582,11 +3707,12 @@ impl Connection {
             &mut self.spaces[SpaceId::Data]
                 .crypto
                 .as_mut()
-                .unwrap() // safe because update_keys() can only be triggered by short packets
+                .unwrap() // safe because key updates can only be triggered by short packets
                 .packet,
-            mem::replace(self.next_crypto.as_mut().unwrap(), new),
+            switch_to,
         );
         self.spaces[SpaceId::Data].sent_with_keys = 0;
+        self.next_crypto = next;
         self.prev_crypto = Some(PrevCrypto {
             crypto: old,
             end_packet,
@@ -3649,6 +3775,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn bytes_in_flight(&self) -> u64 {
         self.path.in_flight.bytes
+    }
+
+    /// The current outgoing Key Phase bit
+    #[cfg(test)]
+    pub(crate) fn key_phase(&self) -> bool {
+        self.key_phase
     }
 
     /// Number of bytes worth of non-ack-only packets that may be sent

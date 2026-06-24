@@ -1162,6 +1162,310 @@ fn key_update_reordered() {
     assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
 }
 
+/// A test `crypto::Session` that layers the QUIC Extended Key Update protocol machinery
+/// (draft-ietf-quic-extended-key-update) on top of a real rustls session.
+///
+/// A production implementation carries `ExtendedKeyUpdate` TLS handshake messages, negotiated via
+/// the TLS flags extension, and derives forward-secret traffic secrets via a fresh ECDHE exchange
+/// (draft-ietf-tls-extended-key-update) — neither of which rustls currently implements. This mock
+/// exercises the connection-layer state machine end to end by carrying single-byte request/response
+/// markers in the post-handshake CRYPTO stream and reusing the RFC 9001 key ratchet as a stand-in
+/// for the freshly derived secret. The connection-layer coordination it drives — request/response
+/// before the Key Phase flip, the initiator/responder asymmetry, and `KEY_UPDATE_ERROR` on an
+/// unsolicited flip — is exactly what the QUIC draft specifies.
+mod eku_mock {
+    use std::{any::Any, sync::Arc};
+
+    use crate::{
+        ConnectError, Side, TransportError,
+        crypto::{
+            self, ExportKeyingMaterialError, ExtendedKeyUpdate, HeaderKey, KeyPair, Keys,
+            PacketKey, Session, UnsupportedVersion,
+        },
+        shared::ConnectionId,
+        transport_parameters::TransportParameters,
+    };
+
+    const EKU_REQUEST: u8 = 1;
+    const EKU_RESPONSE: u8 = 2;
+
+    pub(super) struct EkuClientConfig(pub(super) Arc<dyn crypto::ClientConfig>);
+
+    impl crypto::ClientConfig for EkuClientConfig {
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            server_name: &str,
+            params: &TransportParameters,
+        ) -> Result<Box<dyn Session>, ConnectError> {
+            Ok(Box::new(EkuSession::new(self.0.clone().start_session(
+                version,
+                server_name,
+                params,
+            )?)))
+        }
+    }
+
+    pub(super) struct EkuServerConfig(pub(super) Arc<dyn crypto::ServerConfig>);
+
+    impl crypto::ServerConfig for EkuServerConfig {
+        fn initial_keys(
+            &self,
+            version: u32,
+            dst_cid: ConnectionId,
+        ) -> Result<Keys, UnsupportedVersion> {
+            self.0.initial_keys(version, dst_cid)
+        }
+
+        fn retry_tag(&self, version: u32, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+            self.0.retry_tag(version, orig_dst_cid, packet)
+        }
+
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            params: &TransportParameters,
+        ) -> Box<dyn Session> {
+            Box::new(EkuSession::new(
+                self.0.clone().start_session(version, params),
+            ))
+        }
+    }
+
+    struct EkuSession {
+        inner: Box<dyn Session>,
+        /// Extended key update marker bytes queued for the next `write_handshake`
+        out: Vec<u8>,
+        /// A completed exchange awaiting collection via `poll_extended_key_update`
+        completed: Option<ExtendedKeyUpdate>,
+        /// Whether we have sent a request and are awaiting the response
+        awaiting_response: bool,
+    }
+
+    impl EkuSession {
+        fn new(inner: Box<dyn Session>) -> Self {
+            Self {
+                inner,
+                out: Vec::new(),
+                completed: None,
+                awaiting_response: false,
+            }
+        }
+    }
+
+    impl Session for EkuSession {
+        fn initial_keys(&self, dst_cid: ConnectionId, side: Side) -> Keys {
+            self.inner.initial_keys(dst_cid, side)
+        }
+
+        fn handshake_data(&self) -> Option<Box<dyn Any>> {
+            self.inner.handshake_data()
+        }
+
+        fn peer_identity(&self) -> Option<Box<dyn Any>> {
+            self.inner.peer_identity()
+        }
+
+        fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+            self.inner.early_crypto()
+        }
+
+        fn early_data_accepted(&self) -> Option<bool> {
+            self.inner.early_data_accepted()
+        }
+
+        fn is_handshaking(&self) -> bool {
+            self.inner.is_handshaking()
+        }
+
+        fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+            // During the handshake everything is real TLS data. Afterwards, with session tickets
+            // disabled, the CRYPTO stream carries only our extended key update markers.
+            if self.inner.is_handshaking()
+                || !matches!(buf.first(), Some(&EKU_REQUEST) | Some(&EKU_RESPONSE))
+            {
+                return self.inner.read_handshake(buf);
+            }
+            for &msg in buf {
+                // Derive the new secrets. Both peers ratchet exactly once per exchange, keeping
+                // their key generations in lockstep just as an RFC 9001 update would.
+                let keys = self.inner.next_1rtt_keys().expect("1-RTT keys available");
+                match msg {
+                    EKU_REQUEST => {
+                        self.out.push(EKU_RESPONSE);
+                        self.completed = Some(ExtendedKeyUpdate {
+                            keys,
+                            initiated_locally: false,
+                        });
+                    }
+                    EKU_RESPONSE => {
+                        self.awaiting_response = false;
+                        self.completed = Some(ExtendedKeyUpdate {
+                            keys,
+                            initiated_locally: true,
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok(false)
+        }
+
+        fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+            self.inner.transport_parameters()
+        }
+
+        fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+            let keys = self.inner.write_handshake(buf);
+            // Only append markers post-handshake, where rustls produces no CRYPTO data of its own.
+            if keys.is_none() && !self.out.is_empty() {
+                buf.append(&mut self.out);
+            }
+            keys
+        }
+
+        fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+            self.inner.next_1rtt_keys()
+        }
+
+        fn is_valid_retry(
+            &self,
+            orig_dst_cid: ConnectionId,
+            header: &[u8],
+            payload: &[u8],
+        ) -> bool {
+            self.inner.is_valid_retry(orig_dst_cid, header, payload)
+        }
+
+        fn export_keying_material(
+            &self,
+            output: &mut [u8],
+            label: &[u8],
+            context: &[u8],
+        ) -> Result<(), ExportKeyingMaterialError> {
+            self.inner.export_keying_material(output, label, context)
+        }
+
+        fn extended_key_update_negotiated(&self) -> bool {
+            true
+        }
+
+        fn initiate_extended_key_update(&mut self) -> bool {
+            if self.awaiting_response {
+                return false;
+            }
+            self.out.push(EKU_REQUEST);
+            self.awaiting_response = true;
+            true
+        }
+
+        fn poll_extended_key_update(&mut self) -> Option<ExtendedKeyUpdate> {
+            self.completed.take()
+        }
+    }
+}
+
+/// Build client and server configs whose crypto sessions speak the mock extended key update
+/// protocol. Session tickets are disabled so the post-handshake CRYPTO stream carries only the
+/// extended key update markers.
+fn eku_configs() -> (ClientConfig, ServerConfig) {
+    let client = ClientConfig::new(Arc::new(eku_mock::EkuClientConfig(Arc::new(
+        client_crypto(),
+    ))));
+
+    let mut rustls_server = QuicServerConfig::inner(
+        vec![CERTIFIED_KEY.cert.der().clone()],
+        PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+    )
+    .unwrap();
+    rustls_server.send_tls13_tickets = 0;
+    let server_crypto: QuicServerConfig = rustls_server.try_into().unwrap();
+    let server =
+        ServerConfig::with_crypto(Arc::new(eku_mock::EkuServerConfig(Arc::new(server_crypto))));
+
+    (client, server)
+}
+
+/// Drives a full extended key update exchange in each direction and verifies the connection-layer
+/// state machine from draft-ietf-quic-extended-key-update.
+#[test]
+fn extended_key_update() {
+    let _guard = subscribe();
+    let (client_config, server_config) = eku_configs();
+    let mut pair = Pair::new(Default::default(), server_config);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+
+    // The extension is negotiated on both ends, and no key update has happened yet.
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .extended_key_update_negotiated()
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .extended_key_update_negotiated()
+    );
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+    assert!(!pair.server_conn_mut(server_ch).key_phase());
+
+    let s = pair
+        .client_streams(client_ch)
+        .open(Dir::Bi)
+        .expect("couldn't open first stream");
+
+    const MSG1: &[u8] = b"hello1";
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    read_from_server(&mut pair, server_ch, s, 0, MSG1);
+
+    // Client-initiated extended key update: the Key Phase bit flips on both ends only after the
+    // request/response exchange completes.
+    info!("initiating client extended key update");
+    pair.client_conn_mut(client_ch).force_key_update();
+    const MSG2: &[u8] = b"hello2";
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.drive();
+    read_from_server(&mut pair, server_ch, s, 6, MSG2);
+    assert!(pair.client_conn_mut(client_ch).key_phase());
+    assert!(pair.server_conn_mut(server_ch).key_phase());
+
+    // A second update initiated by the server exercises the reverse direction and a sequential
+    // update, flipping the Key Phase bit back.
+    info!("initiating server extended key update");
+    pair.server_conn_mut(server_ch).force_key_update();
+    const MSG3: &[u8] = b"hello3";
+    pair.client_send(client_ch, s).write(MSG3).unwrap();
+    pair.drive();
+    read_from_server(&mut pair, server_ch, s, 12, MSG3);
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+    assert!(!pair.server_conn_mut(server_ch).key_phase());
+
+    // Nothing was retransmitted as lost, confirming the coordinated key transition kept both
+    // peers in sync across both updates.
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
+fn read_from_server(
+    pair: &mut Pair,
+    server_ch: ConnectionHandle,
+    s: StreamId,
+    offset: u64,
+    expected: &[u8],
+) {
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == offset && chunk.bytes == expected
+    );
+    let _ = chunks.finalize();
+}
+
 #[test]
 fn initial_retransmit() {
     let _guard = subscribe();

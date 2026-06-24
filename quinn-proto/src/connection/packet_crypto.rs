@@ -100,13 +100,22 @@ pub(super) fn decrypt_packet_body(
         }
     }) {
         &prev.crypto.remote
-    } else {
+    } else if let Some(next) = next_crypto {
         // We're in the Data space with a key phase mismatch and either there is no locally
         // initiated key update or the locally initiated key update was acknowledged by a
         // lower-numbered packet. The key phase mismatch must therefore represent a new
         // remotely-initiated key update.
         crypto_update = true;
-        &next_crypto.unwrap().remote
+        &next.remote
+    } else {
+        // There are no keys staged for the next key phase. With RFC 9001 key updates this never
+        // happens, as the next keys are always precomputed. Under the Extended Key Update
+        // extension (draft-ietf-quic-extended-key-update) it means the peer changed the Key Phase
+        // bit without a completed `ExtendedKeyUpdate` exchange, which Section 5 requires to be
+        // treated as a connection error of type KEY_UPDATE_ERROR.
+        return Err(Some(TransportError::KEY_UPDATE_ERROR(
+            "key phase changed without an extended key update",
+        )));
     };
 
     crypto

@@ -648,12 +648,34 @@ impl Connection {
     /// Update traffic keys spontaneously
     ///
     /// This primarily exists for testing purposes.
+    ///
+    /// When the QUIC Extended Key Update extension
+    /// ([draft-ietf-quic-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/))
+    /// has been negotiated (see [`extended_key_update_negotiated`](Self::extended_key_update_negotiated)),
+    /// this initiates an extended key update: an `ExtendedKeyUpdate` request/response exchange is
+    /// performed with the peer to derive new traffic secrets before the Key Phase bit is flipped.
+    /// Otherwise it performs an RFC 9001 key update.
     pub fn force_key_update(&self) {
         self.0
             .state
             .lock("force_key_update")
             .inner
             .force_key_update()
+    }
+
+    /// Whether the QUIC Extended Key Update extension is in use on this connection
+    ///
+    /// Returns `true` once the handshake has confirmed that both peers negotiated
+    /// [draft-ietf-quic-extended-key-update](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/).
+    /// While this is `true`, key updates triggered by [`force_key_update`](Self::force_key_update)
+    /// or routine key exhaustion are coordinated extended key updates rather than the RFC 9001
+    /// Section 6 mechanism.
+    pub fn extended_key_update_negotiated(&self) -> bool {
+        self.0
+            .state
+            .lock("extended_key_update_negotiated")
+            .inner
+            .extended_key_update_negotiated()
     }
 
     /// Derive keying material from this connection's TLS session secrets.
