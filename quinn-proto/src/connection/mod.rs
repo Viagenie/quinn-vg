@@ -1367,13 +1367,16 @@ impl Connection {
                 // arrives.
                 trace!("extended key update completed (initiator); switching keys");
                 self.update_keys(None, false);
-                self.ext_key_update_in_progress = false;
             } else {
                 // Responder: retain the previous secrets until a packet with the flipped Key
                 // Phase bit is received and decrypted with the new keys, which drives the switch
                 // through the incoming-key-update path in `decrypt_packet`.
                 trace!("extended key update completed (responder); awaiting key phase flip");
             }
+            // Clear the in-progress flag for both roles. In particular, if a locally-initiated
+            // request lost a clash tie-break and was dropped in favor of responding to the peer's
+            // request, this lets future updates be initiated again.
+            self.ext_key_update_in_progress = false;
         }
     }
 

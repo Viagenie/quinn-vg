@@ -1548,6 +1548,61 @@ fn extended_key_update_real_tls() {
     assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
 }
 
+/// When both peers initiate an extended key update simultaneously, their requests cross in flight.
+/// The clash is resolved by the lexicographic tie-break (TLS-EKU Section 5 / QUIC-EKU Section 4) so
+/// that the keys advance by exactly one generation and the connection stays in sync.
+#[test]
+fn extended_key_update_clash() {
+    let _guard = subscribe();
+    let (client_config, server_config) = real_eku_configs();
+    let mut pair = Pair::new(Default::default(), server_config);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+    assert!(!pair.server_conn_mut(server_ch).key_phase());
+
+    let s = pair
+        .client_streams(client_ch)
+        .open(Dir::Bi)
+        .expect("couldn't open first stream");
+    const MSG1: &[u8] = b"hello1";
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    read_from_server(&mut pair, server_ch, s, 0, MSG1);
+
+    // Both endpoints initiate at the same time; their key_update_request messages cross.
+    info!("simultaneous extended key updates (clash)");
+    pair.client_conn_mut(client_ch).force_key_update();
+    pair.server_conn_mut(server_ch).force_key_update();
+
+    const MSG2: &[u8] = b"hello2";
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.drive();
+    read_from_server(&mut pair, server_ch, s, 6, MSG2);
+
+    // Exactly one generation advanced, so both peers flipped the Key Phase bit once and agree.
+    assert!(pair.client_conn_mut(client_ch).key_phase());
+    assert!(pair.server_conn_mut(server_ch).key_phase());
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+
+    // A subsequent update still works after the clash, proving neither side is stuck "in progress".
+    info!("post-clash extended key update");
+    pair.client_conn_mut(client_ch).force_key_update();
+    const MSG3: &[u8] = b"hello3";
+    pair.client_send(client_ch, s).write(MSG3).unwrap();
+    pair.drive();
+    read_from_server(&mut pair, server_ch, s, 12, MSG3);
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+    assert!(!pair.server_conn_mut(server_ch).key_phase());
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
 /// The `extended_key_update_interval` transport config triggers routine extended key updates.
 #[test]
 fn extended_key_update_interval() {
