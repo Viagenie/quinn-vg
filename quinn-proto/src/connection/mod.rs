@@ -1202,6 +1202,14 @@ impl Connection {
                     self.zero_rtt_crypto = None;
                     self.prev_crypto = None;
                 }
+                Timer::ExtendedKeyUpdate => {
+                    trace!("routine extended key update");
+                    self.initiate_ext_key_update();
+                    // Schedule the next routine update.
+                    if let Some(interval) = self.config.extended_key_update_interval {
+                        self.timers.set(Timer::ExtendedKeyUpdate, now + interval);
+                    }
+                }
                 Timer::PathValidation => {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
@@ -2035,6 +2043,7 @@ impl Connection {
     ) {
         self.total_authed_packets += 1;
         self.reset_keep_alive(now);
+        self.arm_extended_key_update(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
         self.receiving_ecn |= ecn.is_some();
@@ -2095,6 +2104,21 @@ impl Connection {
             _ => return,
         };
         self.timers.set(Timer::KeepAlive, now + interval);
+    }
+
+    /// Arm the routine extended key update timer if configured, negotiated, and not already armed
+    fn arm_extended_key_update(&mut self, now: Instant) {
+        let interval = match self.config.extended_key_update_interval {
+            Some(x)
+                if self.state.is_established()
+                    && self.timers.get(Timer::ExtendedKeyUpdate).is_none()
+                    && self.crypto.extended_key_update_negotiated() =>
+            {
+                x
+            }
+            _ => return,
+        };
+        self.timers.set(Timer::ExtendedKeyUpdate, now + interval);
     }
 
     fn reset_cid_retirement(&mut self) {
@@ -3797,7 +3821,15 @@ impl Connection {
     pub(crate) fn is_idle(&self) -> bool {
         Timer::VALUES
             .iter()
-            .filter(|&&t| !matches!(t, Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard))
+            .filter(|&&t| {
+                !matches!(
+                    t,
+                    Timer::KeepAlive
+                        | Timer::PushNewCid
+                        | Timer::KeyDiscard
+                        | Timer::ExtendedKeyUpdate
+                )
+            })
             .filter_map(|&t| Some((t, self.timers.get(t)?)))
             .min_by_key(|&(_, time)| time)
             .is_none_or(|(timer, _)| timer == Timer::Idle)

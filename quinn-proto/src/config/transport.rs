@@ -45,6 +45,7 @@ pub struct TransportConfig {
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
+    pub(crate) extended_key_update_interval: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
@@ -270,6 +271,27 @@ impl TransportConfig {
         self
     }
 
+    /// Interval at which to perform a routine QUIC Extended Key Update
+    /// ([draft-ietf-quic-extended-key-update][eku]) for forward secrecy.
+    ///
+    /// When set, and the extension has been negotiated with the peer (which requires a TLS
+    /// backend that supports it, and that it is enabled on both peers), the endpoint initiates a
+    /// fresh extended key update this often, deriving new traffic secrets from a new (EC)DHE
+    /// exchange. This bounds the amount of data protected under any single key and the window of
+    /// exposure following a key compromise.
+    ///
+    /// `None` (the default) disables routine extended key updates; updates can still be triggered
+    /// on demand via [`Connection::force_key_update`](crate::Connection::force_key_update), and
+    /// routine updates due to key exhaustion still occur.
+    ///
+    /// Has no effect if the extension was not negotiated.
+    ///
+    /// [eku]: https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/
+    pub fn extended_key_update_interval(&mut self, value: Option<Duration>) -> &mut Self {
+        self.extended_key_update_interval = value;
+        self
+    }
+
     /// Maximum quantity of out-of-order crypto layer data to buffer
     pub fn crypto_buffer_size(&mut self, value: usize) -> &mut Self {
         self.crypto_buffer_size = value;
@@ -389,6 +411,7 @@ impl Default for TransportConfig {
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
+            extended_key_update_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
@@ -426,6 +449,7 @@ impl fmt::Debug for TransportConfig {
             max_outgoing_bytes_per_second,
             persistent_congestion_threshold,
             keep_alive_interval,
+            extended_key_update_interval,
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
@@ -462,6 +486,7 @@ impl fmt::Debug for TransportConfig {
                 persistent_congestion_threshold,
             )
             .field("keep_alive_interval", keep_alive_interval)
+            .field("extended_key_update_interval", extended_key_update_interval)
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)

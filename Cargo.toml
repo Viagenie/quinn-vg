@@ -73,3 +73,8 @@ unused_qualifications = "warn"
 manual_let_else = "warn"
 or_fun_call = "warn"
 use_self = "warn"
+
+# Temporary: build against a local rustls checkout that implements the TLS Extended
+# Key Update (draft-ietf-tls-extended-key-update) used by the QUIC extended key update.
+[patch.crates-io]
+rustls = { path = "../rustls/rustls" }

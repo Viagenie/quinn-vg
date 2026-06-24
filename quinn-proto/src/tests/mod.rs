@@ -1466,6 +1466,114 @@ fn read_from_server(
     let _ = chunks.finalize();
 }
 
+/// Build client and server configs whose real rustls sessions negotiate and perform the TLS
+/// Extended Key Update (draft-ietf-tls-extended-key-update). Exercises the actual handshake-flag
+/// negotiation, `ExtendedKeyUpdate` messages over real CRYPTO frames, the fresh (EC)DHE exchange,
+/// and the Section 7 key schedule — no mock involved.
+fn real_eku_configs() -> (ClientConfig, ServerConfig) {
+    let mut client_crypto = client_crypto();
+    Arc::get_mut(&mut client_crypto.inner)
+        .unwrap()
+        .extended_key_update = true;
+    let client = ClientConfig::new(Arc::new(client_crypto));
+
+    let mut rustls_server = QuicServerConfig::inner(
+        vec![CERTIFIED_KEY.cert.der().clone()],
+        PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+    )
+    .unwrap();
+    rustls_server.extended_key_update = true;
+    let server_crypto: QuicServerConfig = rustls_server.try_into().unwrap();
+    let server = ServerConfig::with_crypto(Arc::new(server_crypto));
+
+    (client, server)
+}
+
+/// End-to-end QUIC extended key update backed by a real rustls TLS Extended Key Update.
+#[test]
+fn extended_key_update_real_tls() {
+    let _guard = subscribe();
+    let (client_config, server_config) = real_eku_configs();
+    let mut pair = Pair::new(Default::default(), server_config);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+
+    // The `extended_key_update` TLS flag was negotiated by both real rustls endpoints.
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .extended_key_update_negotiated()
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .extended_key_update_negotiated()
+    );
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+    assert!(!pair.server_conn_mut(server_ch).key_phase());
+
+    let s = pair
+        .client_streams(client_ch)
+        .open(Dir::Bi)
+        .expect("couldn't open first stream");
+    const MSG1: &[u8] = b"hello1";
+    pair.client_send(client_ch, s).write(MSG1).unwrap();
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Bi }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
+    read_from_server(&mut pair, server_ch, s, 0, MSG1);
+
+    // Client-initiated extended key update: drives a real ExtendedKeyUpdate request/response
+    // exchange (fresh ECDHE) before the Key Phase bit flips on both ends.
+    info!("client-initiated real extended key update");
+    pair.client_conn_mut(client_ch).force_key_update();
+    const MSG2: &[u8] = b"hello2";
+    pair.client_send(client_ch, s).write(MSG2).unwrap();
+    pair.drive();
+    read_from_server(&mut pair, server_ch, s, 6, MSG2);
+    assert!(pair.client_conn_mut(client_ch).key_phase());
+    assert!(pair.server_conn_mut(server_ch).key_phase());
+
+    // A server-initiated update exercises the reverse direction.
+    info!("server-initiated real extended key update");
+    pair.server_conn_mut(server_ch).force_key_update();
+    const MSG3: &[u8] = b"hello3";
+    pair.client_send(client_ch, s).write(MSG3).unwrap();
+    pair.drive();
+    read_from_server(&mut pair, server_ch, s, 12, MSG3);
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+    assert!(!pair.server_conn_mut(server_ch).key_phase());
+
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
+/// The `extended_key_update_interval` transport config triggers routine extended key updates.
+#[test]
+fn extended_key_update_interval() {
+    let _guard = subscribe();
+    let (mut client_config, server_config) = real_eku_configs();
+    let mut transport = TransportConfig::default();
+    transport.extended_key_update_interval(Some(Duration::from_millis(50)));
+    client_config.transport = Arc::new(transport);
+
+    let mut pair = Pair::new(Default::default(), server_config);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .extended_key_update_negotiated()
+    );
+    assert!(!pair.client_conn_mut(client_ch).key_phase());
+
+    // Advance past the configured interval; the routine update timer fires on the next drive and
+    // the client initiates an extended key update, flipping the Key Phase bit on both peers.
+    pair.time += Duration::from_millis(75);
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).key_phase());
+    assert!(pair.server_conn_mut(server_ch).key_phase());
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+}
+
 #[test]
 fn initial_retransmit() {
     let _guard = subscribe();

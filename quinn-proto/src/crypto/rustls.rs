@@ -182,6 +182,27 @@ impl crypto::Session for TlsSession {
         })
     }
 
+    fn extended_key_update_negotiated(&self) -> bool {
+        self.inner.extended_key_update_negotiated()
+    }
+
+    fn initiate_extended_key_update(&mut self) -> bool {
+        // A `key_update_request` is queued for the next `write_handshake`. Errors here mean the
+        // crypto state could not start an update; treat that as "not started".
+        self.inner.initiate_extended_key_update().unwrap_or(false)
+    }
+
+    fn poll_extended_key_update(&mut self) -> Option<crypto::ExtendedKeyUpdate> {
+        let (keys, initiated_locally) = self.inner.next_extended_key_update_keys()?;
+        Some(crypto::ExtendedKeyUpdate {
+            keys: KeyPair {
+                local: Box::new(keys.local),
+                remote: Box::new(keys.remote),
+            },
+            initiated_locally,
+        })
+    }
+
     fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool {
         let Some(tag_start) = payload.len().checked_sub(16) else {
             return false;
