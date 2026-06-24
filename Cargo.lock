@@ -2193,6 +2193,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.38"
+source = "git+https://github.com/marcblanchet/rustls-mb.git?branch=extended-key-update#b52a32990ae0050d26ae05b0014ffb67094e452f"
 dependencies = [
  "aws-lc-rs",
  "log",
